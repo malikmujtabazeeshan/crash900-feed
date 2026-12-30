@@ -1,0 +1,119 @@
+name: Update Crash 900 Candles (v3)
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: crash900-candles-v3
+  cancel-in-progress: true
+
+jobs:
+  update-candles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Fetch Deriv Crash 900 candles
+        env:
+          SYMBOL: CRASH900
+          DERIV_APP_ID: "1089"
+          OUTPUT_FILE: candles.json
+          GRANULARITY: "60"
+          CANDLE_COUNT: "200"
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs/promises";
+            const symbol = process.env.SYMBOL || "CRASH900";
+            const appId = process.env.DERIV_APP_ID || "1089";
+            const outputFile = process.env.OUTPUT_FILE || "candles.json";
+            const granularity = Number(process.env.GRANULARITY || 60);
+            const count = Number(process.env.CANDLE_COUNT || 200);
+            const url = `wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(appId)}`;
+
+            let done = false;
+            const ws = new WebSocket(url);
+            const finish = (code, msg) => {
+              if (done) return;
+              done = true;
+              console[code === 0 ? "log" : "error"](msg);
+              try { ws.close(); } catch {}
+              process.exit(code);
+            };
+            const timer = setTimeout(() => finish(1, `Timed out after 20s waiting for ${symbol}`), 20000);
+
+            ws.addEventListener("open", () => {
+              console.log(`Connected. Requesting ${count} candles for ${symbol}...`);
+              ws.send(JSON.stringify({
+                ticks_history: symbol,
+                adjust_start_time: 1,
+                count,
+                end: "latest",
+                granularity,
+                style: "candles",
+              }));
+            });
+
+            ws.addEventListener("message", async (event) => {
+              try {
+                const data = JSON.parse(String(event.data));
+                if (data.error) {
+                  clearTimeout(timer);
+                  return finish(1, `Deriv API error: ${data.error.message}`);
+                }
+                if (Array.isArray(data.candles)) {
+                  clearTimeout(timer);
+                  await fs.writeFile(
+                    outputFile,
+                    JSON.stringify({ symbol, granularity, updatedAt: new Date().toISOString(), candles: data.candles }, null, 2) + "\n",
+                    "utf8"
+                  );
+                  return finish(0, `Wrote ${data.candles.length} candles to ${outputFile}`);
+                }
+              } catch (err) {
+                clearTimeout(timer);
+                finish(1, `Parse/write error: ${err.message}`);
+              }
+            });
+
+            ws.addEventListener("error", (err) => {
+              clearTimeout(timer);
+              finish(1, `WebSocket error: ${err?.message || "connection failed"}`);
+            });
+
+            ws.addEventListener("close", (event) => {
+              if (!done) {
+                clearTimeout(timer);
+                finish(1, `WebSocket closed early (code=${event.code})`);
+              }
+            });
+          '
+
+      - name: Commit and push candles.json
+        run: |
+          if [ ! -s candles.json ]; then
+            echo "ERROR: candles.json is missing or empty"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add candles.json
+          if git diff --staged --quiet; then
+            echo "No changes to candles.json"
+            exit 0
+          fi
+          git commit -m "chore: update candles.json [skip ci]"
+          git pull --rebase --autostash origin main
+          git push
